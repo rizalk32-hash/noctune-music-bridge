@@ -3,9 +3,7 @@ import asyncio
 from fastapi import FastAPI, Request, Query, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from telethon import TelegramClient
-from telethon.sessions import StringSession
-from telethon.tl.types import DocumentAttributeAudio
+from pyrogram import Client
 
 API_ID = int(os.environ.get("API_ID", 0))
 API_HASH = os.environ.get("API_HASH", "")
@@ -22,32 +20,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+tg = Client(
+    "nocturne_session",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    session_string=SESSION_STRING,
+    in_memory=True,
+    no_updates=True
+)
+
 tracks_cache = []
 
 async def refresh_tracks():
     global tracks_cache
-    if not client.is_connected():
-        await client.connect()
-    entity = await client.get_entity(CHANNEL_ID)
+    if not tg.is_connected:
+        await tg.start()
     items = []
-    async for msg in client.iter_messages(entity, limit=200):
-        if msg.audio or (msg.document and msg.document.mime_type and msg.document.mime_type.startswith("audio/")):
-            doc = msg.audio or msg.document
-            title = f"Track {msg.id}"
-            artist = "Unknown Artist"
-            duration = 0
-            for attr in doc.attributes:
-                if isinstance(attr, DocumentAttributeAudio):
-                    if attr.title:
-                        title = attr.title
-                    if attr.performer:
-                        artist = attr.performer
-                    if attr.duration:
-                        duration = attr.duration
-            if title == f"Track {msg.id}" and msg.file and msg.file.name:
-                title = os.path.splitext(msg.file.name)[0]
-            mime = doc.mime_type or "audio/flac"
+    async for msg in tg.get_chat_history(CHANNEL_ID, limit=150):
+        audio = msg.audio or (msg.document if (msg.document and msg.document.mime_type and msg.document.mime_type.startswith("audio/")) else None)
+        if audio:
+            title = getattr(audio, "title", None) or (os.path.splitext(audio.file_name)[0] if getattr(audio, "file_name", None) else f"Track {msg.id}")
+            artist = getattr(audio, "performer", None) or "Unknown Artist"
+            duration = getattr(audio, "duration", 0) or 0
+            mime = getattr(audio, "mime_type", None) or "audio/flac"
             suffix = "flac" if "flac" in mime else "mp3"
             items.append({
                 "id": str(msg.id),
@@ -58,7 +53,7 @@ async def refresh_tracks():
                 "artist": artist,
                 "track": msg.id,
                 "duration": duration,
-                "size": doc.size,
+                "size": getattr(audio, "file_size", 0) or 0,
                 "contentType": mime,
                 "suffix": suffix,
                 "bitRate": 1411 if suffix == "flac" else 320,
@@ -70,8 +65,11 @@ async def refresh_tracks():
 
 @app.on_event("startup")
 async def startup_event():
-    await client.connect()
-    asyncio.create_task(refresh_tracks())
+    try:
+        await tg.start()
+        asyncio.create_task(refresh_tracks())
+    except Exception as e:
+        print(f"Startup Telegram warning: {e}")
 
 def subsonic_response(data: dict = None):
     payload = {
@@ -109,11 +107,7 @@ async def open_subsonic_ext():
 @app.api_route("/rest/getMusicFolders", methods=["GET", "POST"])
 @app.api_route("/rest/getMusicFolders.view", methods=["GET", "POST"])
 async def get_music_folders():
-    return subsonic_response({
-        "musicFolders": {
-            "musicFolder": [{"id": 1, "name": CHANNEL_ID}]
-        }
-    })
+    return subsonic_response({"musicFolders": {"musicFolder": [{"id": 1, "name": CHANNEL_ID}]}})
 
 @app.api_route("/rest/getIndexes", methods=["GET", "POST"])
 @app.api_route("/rest/getIndexes.view", methods=["GET", "POST"])
@@ -169,29 +163,18 @@ async def search3(query: str = Query("")):
     if not tracks_cache:
         await refresh_tracks()
     q = query.strip().strip('"').lower()
-    if not q:
-        matched = tracks_cache
-    else:
-        matched = [
-            t for t in tracks_cache
-            if q in t["title"].lower() or q in t["artist"].lower()
-        ]
-    return subsonic_response({
-        "searchResult3": {
-            "song": matched
-        }
-    })
+    matched = tracks_cache if not q else [
+        t for t in tracks_cache
+        if q in t["title"].lower() or q in t["artist"].lower()
+    ]
+    return subsonic_response({"searchResult3": {"song": matched}})
 
 @app.api_route("/rest/getRandomSongs", methods=["GET", "POST"])
 @app.api_route("/rest/getRandomSongs.view", methods=["GET", "POST"])
 async def get_random_songs(size: int = Query(50)):
     if not tracks_cache:
         await refresh_tracks()
-    return subsonic_response({
-        "randomSongs": {
-            "song": tracks_cache[:size]
-        }
-    })
+    return subsonic_response({"randomSongs": {"song": tracks_cache[:size]}})
 
 @app.api_route("/rest/scrobble", methods=["GET", "POST"])
 @app.api_route("/rest/scrobble.view", methods=["GET", "POST"])
@@ -203,17 +186,16 @@ async def scrobble():
 @app.api_route("/rest/download", methods=["GET", "POST"])
 @app.api_route("/rest/download.view", methods=["GET", "POST"])
 async def stream_audio(request: Request, id: str = Query(...)):
-    if not client.is_connected():
-        await client.connect()
+    if not tg.is_connected:
+        await tg.start()
     msg_id = int(id)
-    entity = await client.get_entity(CHANNEL_ID)
-    msg = await client.get_messages(entity, ids=msg_id)
-    if not msg or not (msg.audio or msg.document):
+    msg = await tg.get_messages(CHANNEL_ID, msg_id)
+    audio = msg.audio or (msg.document if (msg.document and msg.document.mime_type and msg.document.mime_type.startswith("audio/")) else None)
+    if not audio:
         raise HTTPException(status_code=404, detail="Audio not found")
 
-    doc = msg.audio or msg.document
-    file_size = doc.size
-    mime_type = doc.mime_type or "audio/flac"
+    file_size = audio.file_size
+    mime_type = audio.mime_type or "audio/flac"
 
     range_header = request.headers.get("range")
     start = 0
@@ -229,10 +211,19 @@ async def stream_audio(request: Request, id: str = Query(...)):
         status_code = 206
 
     content_length = end - start + 1
+    chunk_size = 1024 * 1024
+    start_chunk = start // chunk_size
+    skip_bytes = start % chunk_size
 
     async def file_iterator():
+        nonlocal skip_bytes
         bytes_sent = 0
-        async for chunk in client.iter_download(doc, offset=start, request_size=524288):
+        async for chunk in tg.stream_media(msg, offset=start_chunk):
+            if skip_bytes > 0:
+                chunk = chunk[skip_bytes:]
+                skip_bytes = 0
+            if not chunk:
+                continue
             if bytes_sent + len(chunk) > content_length:
                 yield chunk[: content_length - bytes_sent]
                 break
