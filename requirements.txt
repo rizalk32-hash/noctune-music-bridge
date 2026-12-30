@@ -1,4 +1,3 @@
 fastapi
 uvicorn
-kurigram
-tgcrypto
+telethon
