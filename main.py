@@ -1,10 +1,8 @@
 import os
 import mimetypes
-from fastapi import FastAPI, Query, Request, HTTPException
+from fastapi import FastAPI, Query, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
-from telethon import TelegramClient
-from telethon.sessions import StringSession
-from telethon.tl.types import DocumentAttributeAudio
+from pyrogram import Client
 
 API_ID = int(os.environ.get("API_ID", "33088177"))
 API_HASH = os.environ.get("API_HASH", "")
@@ -12,15 +10,21 @@ SESSION_STRING = os.environ.get("SESSION_STRING", "")
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "HIRESINDO")
 
 app = FastAPI()
-client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+tg = Client(
+    "nocturne_bridge",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    session_string=SESSION_STRING,
+    in_memory=True
+)
 
 @app.on_event("startup")
 async def startup_event():
-    await client.connect()
+    await tg.start()
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    await client.disconnect()
+    await tg.stop()
 
 def subsonic_response(data: dict):
     base = {"status": "ok", "version": "1.16.1", "type": "nocturne-bridge", "serverVersion": "1.0.0"}
@@ -29,18 +33,18 @@ def subsonic_response(data: dict):
 
 async def fetch_telegram_tracks(limit: int = 50, query: str = ""):
     tracks = []
-    async for message in client.iter_messages(CHANNEL_ID, limit=limit, search=query if query else None):
-        if message.audio or (message.document and message.document.mime_type and "audio" in message.document.mime_type):
-            title = f"Track {message.id}"
-            artist = "HIRESINDO"
-            duration = 0
-            if message.document:
-                for attr in message.document.attributes:
-                    if isinstance(attr, DocumentAttributeAudio):
-                        title = attr.title or title
-                        artist = attr.performer or artist
-                        duration = attr.duration or 0
-            mime = message.document.mime_type if message.document else "audio/flac"
+    if query:
+        iterator = tg.search_messages(CHANNEL_ID, query=query, limit=limit)
+    else:
+        iterator = tg.get_chat_history(CHANNEL_ID, limit=limit)
+
+    async for message in iterator:
+        media = message.audio or message.document
+        if media and (message.audio or (media.mime_type and "audio" in media.mime_type)):
+            title = getattr(media, "title", None) or getattr(media, "file_name", None) or f"Track {message.id}"
+            artist = getattr(media, "performer", None) or "HIRESINDO"
+            duration = getattr(media, "duration", 0) or 0
+            mime = getattr(media, "mime_type", None) or "audio/flac"
             ext = mimetypes.guess_extension(mime) or ".flac"
             tracks.append({
                 "id": str(message.id),
@@ -110,14 +114,15 @@ async def search3(query: str = Query("")):
 @app.get("/rest/stream")
 @app.get("/rest/stream.view")
 async def stream(id: str = Query(...)):
-    msg = await client.get_messages(CHANNEL_ID, ids=int(id))
-    if not msg or not msg.media:
+    msg = await tg.get_messages(CHANNEL_ID, message_ids=int(id))
+    if not msg or not (msg.audio or msg.document):
         raise HTTPException(status_code=404, detail="Audio not found")
     
-    mime = msg.document.mime_type if msg.document else "audio/flac"
+    media = msg.audio or msg.document
+    mime = getattr(media, "mime_type", None) or "audio/flac"
 
     async def file_generator():
-        async for chunk in client.iter_download(msg.media, chunk_size=512 * 1024):
+        async for chunk in tg.stream_media(msg):
             yield chunk
 
     return StreamingResponse(file_generator(), media_type=mime)
