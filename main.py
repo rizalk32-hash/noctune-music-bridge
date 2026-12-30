@@ -8,9 +8,17 @@ from pyrogram import Client
 API_ID = int(os.environ.get("API_ID", 0))
 API_HASH = os.environ.get("API_HASH", "")
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "hiresindo")
+RAW_CHANNELS = os.environ.get("CHANNEL_ID", "hiresindo")
 
-app = FastAPI(title="Nocturne Navidrome Bridge")
+def parse_channel(ch: str):
+    ch = ch.strip().lstrip("@")
+    if ch.lstrip("-").isdigit():
+        return int(ch)
+    return ch
+
+CHANNELS = [parse_channel(c) for c in RAW_CHANNELS.split(",") if c.strip()]
+
+app = FastAPI(title="Nocturne Multi-Channel Navidrome Bridge")
 
 app.add_middleware(
     CORSMiddleware,
@@ -36,30 +44,39 @@ async def refresh_tracks():
     if not tg.is_connected:
         await tg.start()
     items = []
-    async for msg in tg.get_chat_history(CHANNEL_ID, limit=150):
-        audio = msg.audio or (msg.document if (msg.document and msg.document.mime_type and msg.document.mime_type.startswith("audio/")) else None)
-        if audio:
-            title = getattr(audio, "title", None) or (os.path.splitext(audio.file_name)[0] if getattr(audio, "file_name", None) else f"Track {msg.id}")
-            artist = getattr(audio, "performer", None) or "Unknown Artist"
-            duration = getattr(audio, "duration", 0) or 0
-            mime = getattr(audio, "mime_type", None) or "audio/flac"
-            suffix = "flac" if "flac" in mime else "mp3"
-            items.append({
-                "id": str(msg.id),
-                "parent": "1",
-                "isDir": False,
-                "title": title,
-                "album": CHANNEL_ID,
-                "artist": artist,
-                "track": msg.id,
-                "duration": duration,
-                "size": getattr(audio, "file_size", 0) or 0,
-                "contentType": mime,
-                "suffix": suffix,
-                "bitRate": 1411 if suffix == "flac" else 320,
-                "isVideo": False,
-                "type": "music",
-            })
+    for ch in CHANNELS:
+        ch_str = str(ch)
+        try:
+            async for msg in tg.get_chat_history(ch, limit=100):
+                audio = msg.audio or (
+                    msg.document if (msg.document and msg.document.mime_type and msg.document.mime_type.startswith("audio/")) else None
+                )
+                if audio:
+                    title = getattr(audio, "title", None) or (
+                        os.path.splitext(audio.file_name)[0] if getattr(audio, "file_name", None) else f"Track {msg.id}"
+                    )
+                    artist = getattr(audio, "performer", None) or "Unknown Artist"
+                    duration = getattr(audio, "duration", 0) or 0
+                    mime = getattr(audio, "mime_type", None) or "audio/flac"
+                    suffix = "flac" if "flac" in mime else "mp3"
+                    items.append({
+                        "id": f"{ch_str}:{msg.id}",
+                        "parent": ch_str,
+                        "isDir": False,
+                        "title": title,
+                        "album": ch_str,
+                        "artist": artist,
+                        "track": msg.id,
+                        "duration": duration,
+                        "size": getattr(audio, "file_size", 0) or 0,
+                        "contentType": mime,
+                        "suffix": suffix,
+                        "bitRate": 1411 if suffix == "flac" else 320,
+                        "isVideo": False,
+                        "type": "music",
+                    })
+        except Exception as e:
+            print(f"Gagal membaca channel {ch_str}: {e}")
     tracks_cache = items
     return items
 
@@ -87,7 +104,12 @@ def subsonic_response(data: dict = None):
 
 @app.get("/")
 async def root():
-    return {"status": "online", "service": "Nocturne Navidrome Bridge", "tracks_loaded": len(tracks_cache)}
+    return {
+        "status": "online",
+        "service": "Nocturne Multi-Channel Navidrome Bridge",
+        "channels": [str(c) for c in CHANNELS],
+        "tracks_loaded": len(tracks_cache)
+    }
 
 @app.api_route("/rest/ping", methods=["GET", "POST"])
 @app.api_route("/rest/ping.view", methods=["GET", "POST"])
@@ -107,7 +129,8 @@ async def open_subsonic_ext():
 @app.api_route("/rest/getMusicFolders", methods=["GET", "POST"])
 @app.api_route("/rest/getMusicFolders.view", methods=["GET", "POST"])
 async def get_music_folders():
-    return subsonic_response({"musicFolders": {"musicFolder": [{"id": 1, "name": CHANNEL_ID}]}})
+    folders = [{"id": idx + 1, "name": str(ch)} for idx, ch in enumerate(CHANNELS)]
+    return subsonic_response({"musicFolders": {"musicFolder": folders}})
 
 @app.api_route("/rest/getIndexes", methods=["GET", "POST"])
 @app.api_route("/rest/getIndexes.view", methods=["GET", "POST"])
@@ -127,33 +150,36 @@ async def get_indexes():
 async def get_album_list2():
     if not tracks_cache:
         await refresh_tracks()
-    return subsonic_response({
-        "albumList2": {
-            "album": [{
-                "id": "album-1",
-                "name": CHANNEL_ID,
-                "artist": "Telegram Channel",
-                "songCount": len(tracks_cache),
-                "duration": sum(t["duration"] for t in tracks_cache),
-                "created": "2026-01-01T00:00:00Z"
-            }]
-        }
-    })
+    albums = []
+    for ch in CHANNELS:
+        ch_str = str(ch)
+        ch_songs = [t for t in tracks_cache if t["album"] == ch_str]
+        albums.append({
+            "id": f"album-{ch_str}",
+            "name": ch_str,
+            "artist": "Telegram Channel",
+            "songCount": len(ch_songs),
+            "duration": sum(t["duration"] for t in ch_songs),
+            "created": "2026-01-01T00:00:00Z"
+        })
+    return subsonic_response({"albumList2": {"album": albums}})
 
 @app.api_route("/rest/getAlbum", methods=["GET", "POST"])
 @app.api_route("/rest/getAlbum.view", methods=["GET", "POST"])
-async def get_album():
+async def get_album(id: str = Query("")):
     if not tracks_cache:
         await refresh_tracks()
+    ch_str = id.replace("album-", "")
+    ch_songs = [t for t in tracks_cache if t["album"] == ch_str] if ch_str else tracks_cache
     return subsonic_response({
         "album": {
-            "id": "album-1",
-            "name": CHANNEL_ID,
+            "id": f"album-{ch_str}",
+            "name": ch_str or "All Channels",
             "artist": "Telegram Channel",
-            "songCount": len(tracks_cache),
-            "duration": sum(t["duration"] for t in tracks_cache),
+            "songCount": len(ch_songs),
+            "duration": sum(t["duration"] for t in ch_songs),
             "created": "2026-01-01T00:00:00Z",
-            "song": tracks_cache
+            "song": ch_songs
         }
     })
 
@@ -165,7 +191,7 @@ async def search3(query: str = Query("")):
     q = query.strip().strip('"').lower()
     matched = tracks_cache if not q else [
         t for t in tracks_cache
-        if q in t["title"].lower() or q in t["artist"].lower()
+        if q in t["title"].lower() or q in t["artist"].lower() or q in t["album"].lower()
     ]
     return subsonic_response({"searchResult3": {"song": matched}})
 
@@ -188,9 +214,18 @@ async def scrobble():
 async def stream_audio(request: Request, id: str = Query(...)):
     if not tg.is_connected:
         await tg.start()
-    msg_id = int(id)
-    msg = await tg.get_messages(CHANNEL_ID, msg_id)
-    audio = msg.audio or (msg.document if (msg.document and msg.document.mime_type and msg.document.mime_type.startswith("audio/")) else None)
+    if ":" in id:
+        raw_ch, raw_msg_id = id.split(":", 1)
+        target_ch = parse_channel(raw_ch)
+        msg_id = int(raw_msg_id)
+    else:
+        target_ch = CHANNELS[0]
+        msg_id = int(id)
+
+    msg = await tg.get_messages(target_ch, msg_id)
+    audio = msg.audio or (
+        msg.document if (msg.document and msg.document.mime_type and msg.document.mime_type.startswith("audio/")) else None
+    )
     if not audio:
         raise HTTPException(status_code=404, detail="Audio not found")
 
